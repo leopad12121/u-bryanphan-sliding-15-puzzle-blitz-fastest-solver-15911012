@@ -27,6 +27,13 @@ the fewest moves.  The transposition table only prunes a board
 already reached in the same round with no more moves made, whose
 subtree was already searched with at least as much room.
 
+Children are expanded in ascending f order, ties broken by cell,
+and the input file is picked by sorted name, so every run of the
+same input follows exactly the same search and writes exactly the
+same output; nothing reads a clock or a random source.  Scoring a
+slide uses a move table precomputed once from the delta tables,
+packing each reading's table, slot and index change together.
+
 Reads the one .in file in /input (or $MAKEFUN_INPUT_DIR) and writes
 one answer per board, in order, to the matching .out file in
 /output (or $MAKEFUN_OUTPUT_DIR).
@@ -56,6 +63,8 @@ NEIGH_EXCL = tuple(
     tuple(tuple(nb for nb in NEIGH[blank] if nb != prev)
           for prev in range(-1, 16))
     for blank in range(16))
+NEIGH_FLAT = tuple(NEIGH_EXCL[blank][prev + 1]
+                   for blank in range(16) for prev in range(-1, 16))
 SHIFT = tuple(4 * cell for cell in range(16))
 TRANSPOSE = tuple((cell % 4) * 4 + cell // 4 for cell in range(16))
 
@@ -112,7 +121,16 @@ _tables = None
 
 
 def load_tables():
-    """The six delta tables: three groups for each division."""
+    """The six delta tables and the precomputed move table.
+
+    MOVE[(blank * 16 + cell) * 16 + tile] packs everything scoring
+    the slide of tile from cell into blank needs, so the search's
+    inner loop does no slot, shift or delta arithmetic of its own:
+    the four readings' table objects, their slots in the flat
+    idx/d lists, the amount each reading's packed index changes,
+    the Manhattan-sum change, and the mask that updates the packed
+    board code.  Entries for slides that cannot happen stay None.
+    """
     global _tables
     if _tables is None:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -120,100 +138,134 @@ def load_tables():
             raw = lzma.decompress(base64.b85decode(fh.read().strip()))
         size = 16 ** 5
         tables = [raw[i * size:(i + 1) * size] for i in range(6)]
-        _tables = (tuple(tables[:3]), tuple(tables[3:]))
+        tabs_a = tuple(tables[:3])
+        tabs_b = tuple(tables[3:])
+        tabs = (tabs_a, tabs_a, tabs_b, tabs_b)
+        move = [None] * (16 * 16 * 16)
+        for blank in range(16):
+            for cell in NEIGH[blank]:
+                diff = blank - cell
+                tdiff = TRANSPOSE[blank] - TRANSPOSE[cell]
+                for tile in range(1, 16):
+                    slot = TILE_SLOT[tile]
+                    move[(blank * 16 + cell) * 16 + tile] = (
+                        tabs[0][slot[0]], slot[0], diff << slot[1],
+                        tabs[1][slot[2]], 3 + slot[2], tdiff << slot[3],
+                        tabs[2][slot[4]], 6 + slot[4], diff << slot[5],
+                        tabs[3][slot[6]], 9 + slot[6], tdiff << slot[7],
+                        MD_DELTA[(tile << 8) | (blank << 4) | cell],
+                        (tile << SHIFT[blank]) ^ (tile << SHIFT[cell]))
+        _tables = (tabs_a, tabs_b, tuple(move))
     return _tables
 
 
-def solve(board, tabs_a, tabs_b):
+def solve(board, tabs_a, tabs_b, move):
     """Fewest moves that solve one board (list of 16 ints)."""
-    board = list(board)
     blank = board.index(0)
     pos = [0] * 16
     code = 0
     for cell, tile in enumerate(board):
         pos[tile] = cell
         code |= tile << (4 * cell)
-    idx = [[0, 0, 0] for _ in range(4)]
+    # Flat per-reading state: reading r's three groups sit at slots
+    # 3 * r .. 3 * r + 2 of idx (packed tile cells) and d (the delta
+    # table's reading for that packed index).
+    idx = [0] * 12
     md = 0
     for tile in range(1, 16):
         md += _MD[tile][pos[tile]]
         slot = TILE_SLOT[tile]
-        idx[0][slot[0]] |= pos[tile] << slot[1]
-        idx[1][slot[2]] |= TRANSPOSE[pos[tile]] << slot[3]
-        idx[2][slot[4]] |= pos[tile] << slot[5]
-        idx[3][slot[6]] |= TRANSPOSE[pos[tile]] << slot[7]
+        idx[slot[0]] |= pos[tile] << slot[1]
+        idx[3 + slot[2]] |= TRANSPOSE[pos[tile]] << slot[3]
+        idx[6 + slot[4]] |= pos[tile] << slot[5]
+        idx[9 + slot[6]] |= TRANSPOSE[pos[tile]] << slot[7]
     tabs = (tabs_a, tabs_a, tabs_b, tabs_b)
-    d = [[tabs[r][g][idx[r][g]] for g in range(3)] for r in range(4)]
-    dsum = [d[r][0] + d[r][1] + d[r][2] for r in range(4)]
+    d = [tabs[r][g][idx[3 * r + g]] for r in range(4) for g in range(3)]
+    dsum = [d[3 * r] + d[3 * r + 1] + d[3 * r + 2] for r in range(4)]
     h0 = md + 2 * max(dsum)
     if h0 == 0:
         return 0
-    idx0, idx1, idx2, idx3 = idx
-    d0, d1, d2, d3 = d
     tt = {}
 
-    def dfs(blank, prev, g, h, bound, md, ds0, ds1, ds2, ds3, code,
-            NEIGH_EXCL=NEIGH_EXCL, MD_DELTA=MD_DELTA, SHIFT=SHIFT,
-            TRANSPOSE=TRANSPOSE, TILE_SLOT=TILE_SLOT, board=board,
-            idx0=idx0, idx1=idx1, idx2=idx2, idx3=idx3,
-            d0=d0, d1=d1, d2=d2, d3=d3,
-            ta=tabs_a, tb=tabs_b, tt=tt):
-        if tt.get(code, 999) <= g:
+    # dfs takes itself as its first argument so the recursive call
+    # loads it as a fast local instead of a closure cell.
+    def dfs(dfs, blank, prev, g, bound, md, ds0, ds1, ds2, ds3, code,
+            NEIGH_FLAT=NEIGH_FLAT, SHIFT=SHIFT, MOVE=move,
+            idx=idx, d=d, tt=tt, tt_get=tt.get):
+        seen_g = tt_get(code)
+        if seen_g is not None and seen_g <= g:
             return 999
         tt[code] = g
-        if h == 0:
-            return -1
         best = 999
         ng = g + 1
-        for nb in NEIGH_EXCL[blank][prev + 1]:
-            tile = board[nb]
-            gi0, sh0, gi1, sh1, gi2, sh2, gi3, sh3 = TILE_SLOT[tile]
-            diff = blank - nb
-            tdiff = TRANSPOSE[blank] - TRANSPOSE[nb]
-            nidx0 = idx0[gi0] + (diff << sh0)
-            nd0 = ta[gi0][nidx0]
-            nidx1 = idx1[gi1] + (tdiff << sh1)
-            nd1 = ta[gi1][nidx1]
-            nidx2 = idx2[gi2] + (diff << sh2)
-            nd2 = tb[gi2][nidx2]
-            nidx3 = idx3[gi3] + (tdiff << sh3)
-            nd3 = tb[gi3][nidx3]
-            nmd = md + MD_DELTA[(tile << 8) | (blank << 4) | nb]
-            nds0 = ds0 + nd0 - d0[gi0]
-            nds1 = ds1 + nd1 - d1[gi1]
-            nds2 = ds2 + nd2 - d2[gi2]
-            nds3 = ds3 + nd3 - d3[gi3]
+        # Score every child first, then expand them in ascending f
+        # order (ties by cell, so the order is fully deterministic).
+        # The most promising child is searched first, which finds the
+        # solution sooner in the final round and reaches transposed
+        # boards at their smallest g sooner in every round.
+        children = []
+        append = children.append
+        move_base = blank << 8
+        for nb in NEIGH_FLAT[blank * 17 + prev + 1]:
+            tile = (code >> SHIFT[nb]) & 15
+            (tab0, off0, add0, tab1, off1, add1,
+             tab2, off2, add2, tab3, off3, add3,
+             md_delta, mask) = MOVE[move_base | (nb << 4) | tile]
+            nmd = md + md_delta
+            base = ng + nmd
+            nidx0 = idx[off0] + add0
+            nd0 = tab0[nidx0]
+            nds0 = ds0 + nd0 - d[off0]
             max_ds = nds0
+            nidx1 = idx[off1] + add1
+            nd1 = tab1[nidx1]
+            nds1 = ds1 + nd1 - d[off1]
             if nds1 > max_ds:
                 max_ds = nds1
+            nidx2 = idx[off2] + add2
+            nd2 = tab2[nidx2]
+            nds2 = ds2 + nd2 - d[off2]
             if nds2 > max_ds:
                 max_ds = nds2
+            nidx3 = idx[off3] + add3
+            nd3 = tab3[nidx3]
+            nds3 = ds3 + nd3 - d[off3]
             if nds3 > max_ds:
                 max_ds = nds3
-            nh = nmd + 2 * max_ds
-            f = ng + nh
+            f = base + max_ds + max_ds
             if f > bound:
                 if f < best:
                     best = f
                 continue
-            old0, od0 = idx0[gi0], d0[gi0]
-            old1, od1 = idx1[gi1], d1[gi1]
-            old2, od2 = idx2[gi2], d2[gi2]
-            old3, od3 = idx3[gi3], d3[gi3]
-            idx0[gi0], d0[gi0] = nidx0, nd0
-            idx1[gi1], d1[gi1] = nidx1, nd1
-            idx2[gi2], d2[gi2] = nidx2, nd2
-            idx3[gi3], d3[gi3] = nidx3, nd3
-            board[blank] = tile
-            board[nb] = 0
-            r = dfs(nb, blank, ng, nh, bound, nmd, nds0, nds1, nds2, nds3,
-                    code ^ (tile << SHIFT[blank]) ^ (tile << SHIFT[nb]))
-            board[nb] = tile
-            board[blank] = 0
-            idx0[gi0], d0[gi0] = old0, od0
-            idx1[gi1], d1[gi1] = old1, od1
-            idx2[gi2], d2[gi2] = old2, od2
-            idx3[gi3], d3[gi3] = old3, od3
+            if f == ng:
+                # The child's bound is 0, so it is the solved board
+                # and this round's bound already allows it.
+                return -1
+            append((f, nb, mask, off0, off1, off2, off3,
+                    nidx0, nd0, nidx1, nd1, nidx2, nd2,
+                    nidx3, nd3, nmd, nds0, nds1, nds2, nds3))
+        if len(children) == 2:
+            if children[0] > children[1]:
+                children[0], children[1] = children[1], children[0]
+        elif len(children) == 3:
+            children.sort()
+        for (f, nb, mask, off0, off1, off2, off3,
+             nidx0, nd0, nidx1, nd1, nidx2, nd2,
+             nidx3, nd3, nmd, nds0, nds1, nds2, nds3) in children:
+            old0, od0 = idx[off0], d[off0]
+            old1, od1 = idx[off1], d[off1]
+            old2, od2 = idx[off2], d[off2]
+            old3, od3 = idx[off3], d[off3]
+            idx[off0], d[off0] = nidx0, nd0
+            idx[off1], d[off1] = nidx1, nd1
+            idx[off2], d[off2] = nidx2, nd2
+            idx[off3], d[off3] = nidx3, nd3
+            r = dfs(dfs, nb, blank, ng, bound, nmd, nds0, nds1, nds2,
+                    nds3, code ^ mask)
+            idx[off0], d[off0] = old0, od0
+            idx[off1], d[off1] = old1, od1
+            idx[off2], d[off2] = old2, od2
+            idx[off3], d[off3] = old3, od3
             if r < 0:
                 return r
             if r < best:
@@ -223,7 +275,7 @@ def solve(board, tabs_a, tabs_b):
     bound = h0
     while True:
         tt.clear()
-        r = dfs(blank, -1, 0, h0, bound, md,
+        r = dfs(dfs, blank, -1, 0, bound, md,
                 dsum[0], dsum[1], dsum[2], dsum[3], code)
         if r < 0:
             return bound
@@ -234,7 +286,7 @@ def main():
     sys.setrecursionlimit(10000)
     in_dir = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
     out_dir = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
-    name = [n for n in os.listdir(in_dir) if n.endswith('.in')][0]
+    name = sorted(n for n in os.listdir(in_dir) if n.endswith('.in'))[0]
     with open(os.path.join(in_dir, name), 'rb') as fh:
         nums = [int(x) for x in fh.read().split()]
     solved = list(range(1, 16)) + [0]
@@ -242,8 +294,9 @@ def main():
     if all(board == solved for board in boards):
         answers = ['0'] * len(boards)
     else:
-        tabs_a, tabs_b = load_tables()
-        answers = [str(solve(board, tabs_a, tabs_b)) for board in boards]
+        tabs_a, tabs_b, move = load_tables()
+        answers = [str(solve(board, tabs_a, tabs_b, move))
+                   for board in boards]
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, name[:-3] + '.out'), 'w') as fh:
         fh.write('\n'.join(answers) + '\n')
