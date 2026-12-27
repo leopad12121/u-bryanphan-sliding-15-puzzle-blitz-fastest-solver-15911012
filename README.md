@@ -18,9 +18,13 @@ Validated on the kit's seven public examples: every output
 byte-identical to the reference, including the practice files
 p1-p5 (10-13 boards each, answers up to the 60-move board in p5),
 and two runs of p5 byte-identical to each other. The solved board
-answers 0 and a one-move board answers 1. Local wall time for a
-whole run, table unpacking included, was about 0.5s on p1-p3,
-0.9s on p4 and 1.6s on p5.
+answers 0 and a one-move board answers 1. The search is fully
+deterministic: children are expanded in ascending f order with
+ties broken by cell, the input file is picked by sorted name, and
+nothing reads a clock or a random source. Scoring a slide uses a
+move table precomputed once from the delta tables, which made the
+hardest public file about 8% faster than the previous version in
+interleaved local runs.
 
 Run: `python3 -P -s main.py` (reads the one `.in` file in
 `/input`, or `$MAKEFUN_INPUT_DIR`, writes the matching `.out` to
